@@ -49,7 +49,7 @@ export class AuthController {
      *             $ref: '#/components/schemas/LoginInput'
      *     responses:
      *       200:
-     *         description: Logged in, returns { token }
+     *         description: Logged in, returns token and user
      *       400:
      *         description: Validation failed
      *       401:
@@ -59,9 +59,9 @@ export class AuthController {
      */
     login = async (req: Request, res: Response): Promise<void> => {
         const { email, password } = req.body;
-        const token = await authService.login(email, password);
+        const result = await authService.login(email, password);
 
-        res.status(200).json({ token });
+        res.status(200).json(result);
     };
 
     /**

@@ -19,6 +19,11 @@ export interface PublicUser {
     email: string;
 }
 
+export interface LoginResponse {
+    token: string;
+    user: PublicUser;
+}
+
 // OWASP minimum settings for Argon2id: 19 MiB memory, 2 iterations, 1 thread
 const hashOptions = {
     type: argon2.argon2id,
@@ -62,7 +67,7 @@ export class AuthService {
         return jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] }) as TokenPayload;
     }
 
-    async login(email: string, password: string): Promise<string> {
+    async login(email: string, password: string): Promise<LoginResponse> {
         const user = await UserModel.findOne({ email }).select('+passwordHash');
 
         if (!user) {
@@ -82,7 +87,19 @@ export class AuthService {
             await user.save();
         }
 
-        return this.createToken({ sub: user._id.toString(), email: user.email });
+        const token = this.createToken({
+            sub: user._id.toString(),
+            email: user.email
+        });
+
+        return {
+            token,
+            user: {
+                _id: user._id.toString(),
+                name: user.name,
+                email: user.email
+            }
+        };
     }
 
     async getUserById(id: string): Promise<PublicUser> {
