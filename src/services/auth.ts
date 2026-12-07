@@ -1,8 +1,10 @@
 import argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
-import { mongo } from 'mongoose';
+import crypto from 'node:crypto';
+import { Types, mongo } from 'mongoose';
 import { env } from '../config/env';
 import { UserModel } from '../models/users';
+import { RefreshTokenModel } from '../models/refreshToken';
 import { UnauthorizedError } from '../apperrors/UnauthorizedError';
 import { UserAlreadyExistsError } from '../apperrors/UserAlreadyExistsError';
 
@@ -11,6 +13,7 @@ import { UserAlreadyExistsError } from '../apperrors/UserAlreadyExistsError';
 export interface TokenPayload {
     sub: string;
     email: string;
+    name: string;
 }
 
 export interface PublicUser {
@@ -19,10 +22,14 @@ export interface PublicUser {
     email: string;
 }
 
-export interface LoginResponse {
-    token: string;
-    user: PublicUser;
+// What login and refresh hand back to the controller
+export interface AuthTokens {
+    accessToken: string;
+    refreshToken: string;
 }
+
+// How long a refresh token lasts (7 days)
+export const REFRESH_TOKEN_MS = 7 * 24 * 60 * 60 * 1000;
 
 // OWASP minimum settings for Argon2id: 19 MiB memory, 2 iterations, 1 thread
 const hashOptions = {
@@ -67,7 +74,32 @@ export class AuthService {
         return jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] }) as TokenPayload;
     }
 
-    async login(email: string, password: string): Promise<LoginResponse> {
+    // SHA-256 hash of the refresh token
+    private hashRefreshToken(token: string): string {
+        return crypto.createHash('sha256').update(token).digest('hex');
+    }
+
+    // Creates a new access token + refresh token pair and saves the refresh token.
+    private async issueTokens(user: { _id: Types.ObjectId; email: string; name: string }): Promise<AuthTokens> {
+        // 32 random bytes: far too many possibilities to guess
+        const refreshToken = crypto.randomBytes(32).toString('base64url');
+
+        await RefreshTokenModel.create({
+            tokenHash: this.hashRefreshToken(refreshToken),
+            userId: user._id,
+            expiresAt: new Date(Date.now() + REFRESH_TOKEN_MS),
+        });
+
+        const accessToken = this.createToken({
+            sub: user._id.toString(),
+            email: user.email,
+            name: user.name,
+        });
+
+        return { accessToken, refreshToken };
+    }
+
+    async login(email: string, password: string): Promise<AuthTokens> {
         const user = await UserModel.findOne({ email }).select('+passwordHash');
 
         if (!user) {
@@ -87,19 +119,36 @@ export class AuthService {
             await user.save();
         }
 
-        const token = this.createToken({
-            sub: user._id.toString(),
-            email: user.email
+        return this.issueTokens(user);
+    }
+
+    // Swap a refresh token for a new access token AND a new refresh token.
+    // The old refresh token is deleted, so each one can only be used once.
+    async refresh(refreshToken: string): Promise<AuthTokens> {
+        const stored = await RefreshTokenModel.findOneAndDelete({
+            tokenHash: this.hashRefreshToken(refreshToken),
         });
 
-        return {
-            token,
-            user: {
-                _id: user._id.toString(),
-                name: user.name,
-                email: user.email
-            }
-        };
+        // The TTL index removes expired tokens, but it only runs about once a minute,
+        // so check the date ourselves as well.
+        if (!stored || stored.expiresAt < new Date()) {
+            throw new UnauthorizedError('Invalid or expired refresh token');
+        }
+
+        const user = await UserModel.findById(stored.userId);
+
+        if (!user) {
+            throw new UnauthorizedError('User not found');
+        }
+
+        return this.issueTokens(user);
+    }
+
+    // Deleting the stored refresh token means it can never be used again.
+    async logout(refreshToken: string): Promise<void> {
+        await RefreshTokenModel.deleteOne({
+            tokenHash: this.hashRefreshToken(refreshToken)
+        });
     }
 
     async getUserById(id: string): Promise<PublicUser> {
